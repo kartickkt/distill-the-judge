@@ -30,6 +30,7 @@ venv/
 .env/
 dtj_infer/
 .venv/
+eval/.env
 
 # OS
 .DS_Store
