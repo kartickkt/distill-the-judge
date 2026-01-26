@@ -17,3 +17,9 @@ Thumbs.db
 
 # Model caches
 .cache/
+
+# Model weights
+*.safetensors
+*.bin
+*.pt
+checkpoints/

@@ -12,7 +12,8 @@ from peft import PeftModel
 # CONFIG
 # ----------------------------
 BASE_MODEL = "meta-llama/Llama-3.2-3B-Instruct"
-LORA_PATH = "./model"
+LORA_PATH = "../dtj_coldstart"
+
 DATASET_PATH = "./eval_set.jsonl"
 MAX_NEW_TOKENS = 256
 
