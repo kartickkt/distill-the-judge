@@ -1,6 +1,16 @@
 # Data
 data/
 
+# Datasets
+training/data/
+data/datasets/
+
+# Training artifacts
+model.tar.gz
+
+# Tokenizers (generated)
+dtj_coldstart/tokenizer.json
+
 # Model weights
 *.safetensors
 *.bin
