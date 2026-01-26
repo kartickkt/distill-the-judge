@@ -1,5 +1,19 @@
-.env
-venv/
-*.pyc
+# Python
 __pycache__/
-data/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+
+# Virtual environments
+venv/
+.env/
+dtj_infer/
+.venv/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Model caches
+.cache/

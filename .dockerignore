@@ -1,0 +1,8 @@
+.git
+__pycache__
+*.pt
+*.bin
+*.safetensors
+datasets/
+logs/
+training-output/
