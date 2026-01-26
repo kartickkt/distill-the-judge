@@ -1,3 +1,13 @@
+# Data
+data/
+
+# Model weights
+*.safetensors
+*.bin
+*.pt
+checkpoints/
+model.tar.gz
+
 # Python
 __pycache__/
 *.pyc
@@ -15,11 +25,5 @@ dtj_infer/
 .DS_Store
 Thumbs.db
 
-# Model caches
+# Caches
 .cache/
-
-# Model weights
-*.safetensors
-*.bin
-*.pt
-checkpoints/
