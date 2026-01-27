@@ -32,7 +32,13 @@ try:
 
         AlgorithmSpecification={
             "TrainingImage": IMAGE_URI,
-            "TrainingInputMode": "File"
+            "TrainingInputMode": "File",
+            "MetricDefinitions": [
+                {"Name": "train:loss", "Regex": "'loss': ([0-9\\.]+)"},
+                {"Name": "eval:loss", "Regex": "'eval_loss': ([0-9\\.]+)"},
+                {"Name": "train:lr", "Regex": "'learning_rate': ([0-9\\.e-]+)"},
+                {"Name": "train:epoch", "Regex": "'epoch': ([0-9\\.]+)"}
+            ]
         },
 
         InputDataConfig=[

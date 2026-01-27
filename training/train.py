@@ -3,8 +3,7 @@ import json
 import torch
 import boto3
 import sys
-import shutil
-import math
+from datetime import datetime
 
 from huggingface_hub import login
 from datasets import load_dataset
@@ -17,12 +16,27 @@ from transformers import (
 )
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 
+# -----------------------------
+# Config
+# -----------------------------
 SCHEMA_KEYS = ["primary", "secondary", "confidence", "schema_version"]
 
+LORA_R = 64
+LORA_ALPHA = 128
+LORA_DROPOUT = 0.05
+MAX_LENGTH = 384
+NUM_EPOCHS = 4
+LR = 2e-4
+
+# -----------------------------
+# Logging
+# -----------------------------
 def log(msg):
     print(f"[TRAIN] {msg}", flush=True)
 
-
+# -----------------------------
+# Secrets
+# -----------------------------
 def get_hf_token():
     secret_name = os.environ.get("HF_SECRET_NAME")
     region_name = os.environ.get("AWS_REGION", "us-east-1")
@@ -42,7 +56,9 @@ def get_hf_token():
         log(f"Failed to fetch HF token: {e}")
         return None
 
-
+# -----------------------------
+# Token weighting helpers
+# -----------------------------
 def build_schema_token_set(tokenizer):
     tokens = set()
     for k in SCHEMA_KEYS:
@@ -53,13 +69,13 @@ def build_schema_token_set(tokenizer):
     return tokens
 
 
-def tokenize(example, tokenizer, schema_tokens, max_length=384):
+def tokenize(example, tokenizer, schema_tokens):
     full_text = example["prompt"] + example["completion"]
 
     tokens = tokenizer(
         full_text,
         truncation=True,
-        max_length=max_length,
+        max_length=MAX_LENGTH,
         padding=False
     )
 
@@ -69,14 +85,16 @@ def tokenize(example, tokenizer, schema_tokens, max_length=384):
     prompt_ids = tokenizer(
         example["prompt"],
         truncation=True,
-        max_length=max_length,
+        max_length=MAX_LENGTH,
         add_special_tokens=False
     )["input_ids"]
 
+    # Mask prompt from loss
     for i in range(min(len(prompt_ids), len(labels))):
         labels[i] = -100
         weights[i] = 0.0
 
+    # Upweight schema tokens
     for i, tok in enumerate(labels):
         if tok in schema_tokens:
             weights[i] = 2.5
@@ -85,7 +103,9 @@ def tokenize(example, tokenizer, schema_tokens, max_length=384):
     tokens["weights"] = weights
     return tokens
 
-
+# -----------------------------
+# Custom Trainer
+# -----------------------------
 class WeightedLossTrainer(Trainer):
     def compute_loss(self, model, inputs, return_outputs=False):
         labels = inputs.pop("labels")
@@ -106,7 +126,40 @@ class WeightedLossTrainer(Trainer):
 
         return (loss, outputs) if return_outputs else loss
 
+# -----------------------------
+# Training Report Writer
+# -----------------------------
+def write_training_report(output_dir, metrics):
+    report = {
+        "timestamp_utc": datetime.utcnow().isoformat(),
+        "dataset_version": os.environ.get("DTJ_DATASET_VERSION", "unknown"),
+        "model": "meta-llama/Llama-3.2-3B-Instruct",
+        "training": {
+            "epochs": NUM_EPOCHS,
+            "learning_rate": LR,
+            "max_length": MAX_LENGTH
+        },
+        "lora": {
+            "r": LORA_R,
+            "alpha": LORA_ALPHA,
+            "dropout": LORA_DROPOUT,
+            "target_modules": [
+                "q_proj", "k_proj", "v_proj", "o_proj",
+                "gate_proj", "up_proj", "down_proj"
+            ]
+        },
+        "final_eval_metrics": metrics
+    }
 
+    path = os.path.join(output_dir, "training_report.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+
+    log(f"Training report written to {path}")
+
+# -----------------------------
+# Main
+# -----------------------------
 def main():
     log("=== DTJ V2 Training ===")
 
@@ -116,25 +169,29 @@ def main():
     os.makedirs(sm_model_dir, exist_ok=True)
     os.makedirs(checkpoint_dir, exist_ok=True)
 
+    # HF Auth
     hf_token = get_hf_token()
     if hf_token:
         login(token=hf_token)
 
+    # Paths
     train_path = "/opt/ml/input/data/training/train.jsonl"
     val_path = "/opt/ml/input/data/validation/val.jsonl"
 
+    log("Loading dataset...")
     dataset = load_dataset("json", data_files={
         "train": train_path,
         "validation": val_path
     })
 
+    # Tokenizer
     model_id = "meta-llama/Llama-3.2-3B-Instruct"
-
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     tokenizer.pad_token = tokenizer.eos_token
 
     schema_tokens = build_schema_token_set(tokenizer)
 
+    log("Tokenizing dataset...")
     num_proc = min(8, os.cpu_count() or 1)
     dataset = dataset.map(
         lambda x: tokenize(x, tokenizer, schema_tokens),
@@ -142,6 +199,7 @@ def main():
         num_proc=num_proc
     )
 
+    # QLoRA config
     bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_use_double_quant=True,
@@ -149,6 +207,7 @@ def main():
         bnb_4bit_compute_dtype=torch.bfloat16,
     )
 
+    log("Loading model...")
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
         quantization_config=bnb_config,
@@ -157,10 +216,11 @@ def main():
 
     model = prepare_model_for_kbit_training(model)
 
+    # LoRA
     lora_config = LoraConfig(
-        r=64,
-        lora_alpha=128,
-        lora_dropout=0.05,
+        r=LORA_R,
+        lora_alpha=LORA_ALPHA,
+        lora_dropout=LORA_DROPOUT,
         target_modules=[
             "q_proj", "k_proj", "v_proj", "o_proj",
             "gate_proj", "up_proj", "down_proj"
@@ -171,12 +231,13 @@ def main():
     model = get_peft_model(model, lora_config)
     model.print_trainable_parameters()
 
+    # Training args
     args = TrainingArguments(
         output_dir=checkpoint_dir,
         per_device_train_batch_size=2,
         gradient_accumulation_steps=8,
-        num_train_epochs=4,
-        learning_rate=2e-4,
+        num_train_epochs=NUM_EPOCHS,
+        learning_rate=LR,
         bf16=True,
 
         evaluation_strategy="steps",
@@ -199,9 +260,14 @@ def main():
     log("Training start...")
     trainer.train()
 
-    log("Saving final model...")
+    log("Running final evaluation...")
+    final_metrics = trainer.evaluate()
+
+    log("Saving model artifacts...")
     model.save_pretrained(sm_model_dir, safe_serialization=True)
     tokenizer.save_pretrained(sm_model_dir)
+
+    write_training_report(sm_model_dir, final_metrics)
 
     log("=== Training Complete ===")
 
