@@ -4,56 +4,44 @@ import argparse
 from pathlib import Path
 from typing import Dict, Any
 
-SYSTEM_PROMPT = """You are Distill-the-Judge, an AI system that verifies logical reasoning in academic and policy arguments.
-Your task is to detect logical fallacies and return a structured JSON verdict.
+SCHEMA_VERSION = "2.0"
 
-Rules:
-- Output MUST be valid JSON
-- Use the specified schema
-- Be concise and academic
-"""
-
-USER_TEMPLATE = """Analyze the following statement:
-
+PROMPT_TEMPLATE = """<|DTJ|>
+ARGUMENT:
 {statement}
 
-Return your verdict as JSON using this schema:
-{schema}
+RETURN_JSON:
 """
 
-SCHEMA = """{
-  "fallacy": true|false,
-  "primary": "Ad Hominem|Strawman|Slippery Slope|False Dilemma|Red Herring|Appeal to Emotion|Circular Reasoning|Hasty Generalization|",
-  "secondary": [],
-  "confidence": 0.0,
-  "explanation": "string"
-}"""
-
+VALID_FALLACIES = [
+    "Ad Hominem",
+    "Strawman",
+    "Slippery Slope",
+    "False Dilemma",
+    "Red Herring",
+    "Appeal to Emotion",
+    "Circular Reasoning",
+    "Hasty Generalization",
+    "None"
+]
 
 def llama_prompt(statement: str) -> str:
-    return (
-        "<|begin_of_text|>\n"
-        "<|start_header_id|>system<|end_header_id|>\n"
-        f"{SYSTEM_PROMPT}\n"
-        "<|eot_id|>\n"
-        "<|start_header_id|>user<|end_header_id|>\n"
-        f"{USER_TEMPLATE.format(statement=statement, schema=SCHEMA)}\n"
-        "<|eot_id|>\n"
-        "<|start_header_id|>assistant<|end_header_id|>\n"
-    )
+    return PROMPT_TEMPLATE.format(statement=statement.strip())
 
 
 def make_target(sample: Dict[str, Any]) -> str:
-    return json.dumps(
-        {
-            "fallacy": sample["logical_fallacy_detected"],
-            "primary": sample["primary_fallacy"],
-            "secondary": sample["secondary_fallacies"],
-            "confidence": 0.95 if sample["logical_fallacy_detected"] else 0.90,
-            "explanation": sample["explanation"].strip(),
-        },
-        ensure_ascii=False,
-    ) + "\n<|eot_id|>"
+    primary = sample["primary_fallacy"]
+    if primary not in VALID_FALLACIES:
+        primary = "None"
+
+    obj = {
+        "primary": primary,
+        "secondary": sample.get("secondary_fallacies", []),
+        "confidence": 0.95 if sample["logical_fallacy_detected"] else 0.90,
+        "schema_version": SCHEMA_VERSION
+    }
+
+    return json.dumps(obj, ensure_ascii=False) + "<|eos|>"
 
 
 def main():
@@ -77,7 +65,6 @@ def main():
 
     random.shuffle(lines)
     split = int(len(lines) * (1 - args.val_ratio))
-
     train, val = lines[:split], lines[split:]
 
     def write_split(data, path):
@@ -92,9 +79,10 @@ def main():
     write_split(train, train_path)
     write_split(val, val_path)
 
-    print("✅ Instruction dataset created")
-    print(f"Train: {len(train)} samples")
-    print(f"Val:   {len(val)} samples")
+    print("✅ DTJ V2 Dataset Created")
+    print(f"Train: {len(train)}")
+    print(f"Val:   {len(val)}")
+    print(f"Schema Version: {SCHEMA_VERSION}")
     print(f"Output: {outdir}")
 
 
