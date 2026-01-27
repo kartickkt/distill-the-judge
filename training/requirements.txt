@@ -20,3 +20,5 @@ pyarrow==14.0.2
 
 # ABI safety
 numpy<2
+
+# torch installed in Dockerfile (2.4.0+cu118) — do not remove
