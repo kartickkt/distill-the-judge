@@ -1,16 +1,33 @@
+# ==============================
+# File: training/prepare_instructions.py
+# DTJ V3 — Contrastive + Latent Probe Dataset Builder (Final)
+# ==============================
+
 import json
 import random
 import argparse
+import hashlib
 from pathlib import Path
 from typing import Dict, Any
 
-SCHEMA_VERSION = "2.0"
+SCHEMA_VERSION = "3.0"
+HASH_BUCKETS = 32
 
-PROMPT_TEMPLATE = """<|DTJ|>
+PROMPT_MAIN = """<|DTJ|>
 ARGUMENT:
 {statement}
 
+INTERNAL:
+ARG_HASH:
+
 RETURN_JSON:
+"""
+
+PROMPT_CONTRAST = """<|DTJ|>
+ARGUMENT:
+{statement}
+
+RETURN_LABEL_ONLY:
 """
 
 VALID_FALLACIES = [
@@ -25,23 +42,59 @@ VALID_FALLACIES = [
     "None"
 ]
 
-def llama_prompt(statement: str) -> str:
-    return PROMPT_TEMPLATE.format(statement=statement.strip())
+
+def llama_prompt_main(statement: str) -> str:
+    return PROMPT_MAIN.format(statement=statement.strip())
 
 
-def make_target(sample: Dict[str, Any]) -> str:
-    primary = sample["primary_fallacy"]
+def llama_prompt_contrast(statement: str) -> str:
+    return PROMPT_CONTRAST.format(statement=statement.strip())
+
+
+def bucket_hash(text: str) -> str:
+    h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    bucket = int(h, 16) % HASH_BUCKETS
+    return f"A{bucket}"
+
+
+def make_json_target(sample: Dict[str, Any], arg_hash: str) -> str:
+    primary = sample.get("primary_fallacy", "None")
     if primary not in VALID_FALLACIES:
         primary = "None"
 
     obj = {
         "primary": primary,
-        "secondary": sample.get("secondary_fallacies", []),
-        "confidence": 0.95 if sample["logical_fallacy_detected"] else 0.90,
+        "confidence": 0.95 if sample.get("logical_fallacy_detected", False) else 0.90,
         "schema_version": SCHEMA_VERSION
     }
 
-    return json.dumps(obj, ensure_ascii=False) + "<|eos|>"
+    return f"ARG_HASH: {arg_hash}\n" + json.dumps(obj, ensure_ascii=False) + "<|eos|>"
+
+
+def make_label_only(sample: Dict[str, Any]) -> str:
+    primary = sample.get("primary_fallacy", "None")
+    if primary not in VALID_FALLACIES:
+        primary = "None"
+    return primary + "<|eos|>"
+
+
+def load_jsonl_safe(path: Path):
+    records = []
+    skipped = 0
+
+    with open(path, "r", encoding="utf-8-sig") as f:
+        for i, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                records.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                print(f"⚠️ Skipping bad JSON on line {i}: {e}")
+                skipped += 1
+
+    print(f"📄 Loaded {len(records)} records, skipped {skipped}")
+    return records
 
 
 def main():
@@ -60,8 +113,10 @@ def main():
     train_path = outdir / "train.jsonl"
     val_path = outdir / "val.jsonl"
 
-    with open(args.input, "r", encoding="utf-8") as f:
-        lines = [json.loads(l) for l in f]
+    lines = load_jsonl_safe(Path(args.input))
+
+    if len(lines) == 0:
+        raise RuntimeError("No valid records found. Input file is not valid JSONL.")
 
     random.shuffle(lines)
     split = int(len(lines) * (1 - args.val_ratio))
@@ -70,19 +125,34 @@ def main():
     def write_split(data, path):
         with open(path, "w", encoding="utf-8") as f:
             for s in data:
+                arg = s.get("original_statement", "").strip()
+                contrast = s.get("contrast_statement", "").strip()
+
+                if not arg or not contrast:
+                    continue
+
+                arg_hash = bucket_hash(arg)
+
                 record = {
-                    "prompt": llama_prompt(s["original_statement"]),
-                    "completion": make_target(s),
+                    "prompt_main": llama_prompt_main(arg),
+                    "completion_main": make_json_target(s, arg_hash),
+                    "prompt_contrast": llama_prompt_contrast(contrast),
+                    "completion_contrast": make_label_only({
+                        "primary_fallacy": s.get("contrast_primary_fallacy", "None")
+                    }),
                 }
+
+                # IMPORTANT: newline for JSONL
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     write_split(train, train_path)
     write_split(val, val_path)
 
-    print("✅ DTJ V2 Dataset Created")
+    print("✅ DTJ V3 Dataset Created")
     print(f"Train: {len(train)}")
     print(f"Val:   {len(val)}")
     print(f"Schema Version: {SCHEMA_VERSION}")
+    print(f"Hash Buckets: {HASH_BUCKETS}")
     print(f"Output: {outdir}")
 
 

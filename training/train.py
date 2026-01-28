@@ -1,8 +1,12 @@
+# ==============================
+# File: training/train.py
+# DTJ V3 — Contrastive + Latent Probe Trainer (Production-Safe)
+# ==============================
+
 import os
 import json
 import torch
 import boto3
-import sys
 from datetime import datetime
 
 from huggingface_hub import login
@@ -19,24 +23,44 @@ from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 # -----------------------------
 # Config
 # -----------------------------
-SCHEMA_KEYS = ["primary", "secondary", "confidence", "schema_version"]
-
-LORA_R = 64
-LORA_ALPHA = 128
-LORA_DROPOUT = 0.05
 MAX_LENGTH = 384
-NUM_EPOCHS = 4
-LR = 2e-4
+NUM_EPOCHS = 3
+LR = 1e-4
+
+LORA_R = 16
+LORA_ALPHA = 32
+LORA_DROPOUT = 0.05
+
+LOSS_WEIGHTS = {
+    "json": 1.5,
+    "label": 3.0,
+    "contrast": 2.0,
+    "hash": 1.0
+}
+
+PRIMARY_LABELS = [
+    "Ad Hominem",
+    "Strawman",
+    "Slippery Slope",
+    "False Dilemma",
+    "Red Herring",
+    "Appeal to Emotion",
+    "Circular Reasoning",
+    "Hasty Generalization",
+    "None"
+]
 
 # -----------------------------
 # Logging
 # -----------------------------
+
 def log(msg):
     print(f"[TRAIN] {msg}", flush=True)
 
 # -----------------------------
 # Secrets
 # -----------------------------
+
 def get_hf_token():
     secret_name = os.environ.get("HF_SECRET_NAME")
     region_name = os.environ.get("AWS_REGION", "us-east-1")
@@ -57,61 +81,122 @@ def get_hf_token():
         return None
 
 # -----------------------------
-# Token weighting helpers
+# Tokenization Helpers
 # -----------------------------
-def build_schema_token_set(tokenizer):
-    tokens = set()
-    for k in SCHEMA_KEYS:
-        for t in tokenizer.encode(f"\"{k}\"", add_special_tokens=False):
-            tokens.add(t)
-    for t in tokenizer.encode("{ } [ ] : ,", add_special_tokens=False):
-        tokens.add(t)
-    return tokens
+
+def build_label_token_set(tokenizer):
+    token_set = set()
+    for l in PRIMARY_LABELS:
+        for t in tokenizer.encode(l, add_special_tokens=False):
+            token_set.add(t)
+    return token_set
 
 
-def tokenize(example, tokenizer, schema_tokens):
-    full_text = example["prompt"] + example["completion"]
+def build_hash_token_set(tokenizer):
+    buckets = " ".join([f"A{i}" for i in range(32)])
+    return set(tokenizer.encode(buckets, add_special_tokens=False))
 
-    tokens = tokenizer(
-        full_text,
+
+# -----------------------------
+# Tokenization
+# -----------------------------
+
+def tokenize(example, tokenizer, label_tokens, hash_tokens):
+    # MAIN PATH
+    full_main = example["prompt_main"] + example["completion_main"]
+    tok_main = tokenizer(
+        full_main,
         truncation=True,
         max_length=MAX_LENGTH,
         padding=False
     )
 
-    labels = tokens["input_ids"].copy()
-    weights = [1.0] * len(labels)
+    labels_main = tok_main["input_ids"].copy()
+    weights_main = [1.0] * len(labels_main)
 
     prompt_ids = tokenizer(
-        example["prompt"],
+        example["prompt_main"],
         truncation=True,
         max_length=MAX_LENGTH,
         add_special_tokens=False
     )["input_ids"]
 
-    # Mask prompt from loss
-    for i in range(min(len(prompt_ids), len(labels))):
-        labels[i] = -100
-        weights[i] = 0.0
+    # Mask prompt
+    for i in range(min(len(prompt_ids), len(labels_main))):
+        labels_main[i] = -100
+        weights_main[i] = 0.0
 
-    # Upweight schema tokens
-    for i, tok in enumerate(labels):
-        if tok in schema_tokens:
-            weights[i] = 2.5
+    # Upweight label + hash tokens
+    for i, tok in enumerate(labels_main):
+        if tok in label_tokens:
+            weights_main[i] = LOSS_WEIGHTS["label"]
+        if tok in hash_tokens:
+            weights_main[i] = LOSS_WEIGHTS["hash"]
 
-    tokens["labels"] = labels
-    tokens["weights"] = weights
-    return tokens
+    # CONTRAST PATH
+    full_contrast = example["prompt_contrast"] + example["completion_contrast"]
+    tok_contrast = tokenizer(
+        full_contrast,
+        truncation=True,
+        max_length=MAX_LENGTH,
+        padding=False
+    )
+
+    labels_contrast = tok_contrast["input_ids"].copy()
+    weights_contrast = [LOSS_WEIGHTS["contrast"]] * len(labels_contrast)
+
+    prompt_ids_c = tokenizer(
+        example["prompt_contrast"],
+        truncation=True,
+        max_length=MAX_LENGTH,
+        add_special_tokens=False
+    )["input_ids"]
+
+    for i in range(min(len(prompt_ids_c), len(labels_contrast))):
+        labels_contrast[i] = -100
+        weights_contrast[i] = 0.0
+
+    return {
+        "input_ids_main": torch.tensor(tok_main["input_ids"], dtype=torch.long),
+        "attention_mask_main": torch.tensor(tok_main["attention_mask"], dtype=torch.long),
+        "labels_main": torch.tensor(labels_main, dtype=torch.long),
+        "weights_main": torch.tensor(weights_main, dtype=torch.float),
+
+        "input_ids_contrast": torch.tensor(tok_contrast["input_ids"], dtype=torch.long),
+        "attention_mask_contrast": torch.tensor(tok_contrast["attention_mask"], dtype=torch.long),
+        "labels_contrast": torch.tensor(labels_contrast, dtype=torch.long),
+        "weights_contrast": torch.tensor(weights_contrast, dtype=torch.float),
+    }
 
 # -----------------------------
-# Custom Trainer
+# Trainer
 # -----------------------------
-class WeightedLossTrainer(Trainer):
+
+class DualPassTrainer(Trainer):
     def compute_loss(self, model, inputs, return_outputs=False):
-        labels = inputs.pop("labels")
-        weights = inputs.pop("weights")
+        # Stack main + contrast into a single batch
+        input_ids = torch.cat(
+            [inputs["input_ids_main"], inputs["input_ids_contrast"]],
+            dim=0
+        )
+        attention_mask = torch.cat(
+            [inputs["attention_mask_main"], inputs["attention_mask_contrast"]],
+            dim=0
+        )
+        labels = torch.cat(
+            [inputs["labels_main"], inputs["labels_contrast"]],
+            dim=0
+        )
+        weights = torch.cat(
+            [inputs["weights_main"], inputs["weights_contrast"]],
+            dim=0
+        )
 
-        outputs = model(**inputs)
+        outputs = model(
+            input_ids=input_ids,
+            attention_mask=attention_mask
+        )
+
         logits = outputs.logits
 
         loss_fct = torch.nn.CrossEntropyLoss(reduction="none")
@@ -120,15 +205,16 @@ class WeightedLossTrainer(Trainer):
             labels.view(-1)
         )
 
-        weights = torch.tensor(weights, device=loss.device).view(-1)
+        weights = weights.view(-1)
         loss = loss * weights
         loss = loss.sum() / (weights.sum() + 1e-6)
 
         return (loss, outputs) if return_outputs else loss
 
 # -----------------------------
-# Training Report Writer
+# Training Report
 # -----------------------------
+
 def write_training_report(output_dir, metrics):
     report = {
         "timestamp_utc": datetime.utcnow().isoformat(),
@@ -143,10 +229,7 @@ def write_training_report(output_dir, metrics):
             "r": LORA_R,
             "alpha": LORA_ALPHA,
             "dropout": LORA_DROPOUT,
-            "target_modules": [
-                "q_proj", "k_proj", "v_proj", "o_proj",
-                "gate_proj", "up_proj", "down_proj"
-            ]
+            "target_modules": ["q_proj", "v_proj", "o_proj"]
         },
         "final_eval_metrics": metrics
     }
@@ -160,8 +243,9 @@ def write_training_report(output_dir, metrics):
 # -----------------------------
 # Main
 # -----------------------------
+
 def main():
-    log("=== DTJ V2 Training ===")
+    log("=== DTJ V3 Training ===")
 
     sm_model_dir = os.environ["SM_MODEL_DIR"]
     checkpoint_dir = "/opt/ml/checkpoints"
@@ -189,14 +273,19 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     tokenizer.pad_token = tokenizer.eos_token
 
-    schema_tokens = build_schema_token_set(tokenizer)
+    label_tokens = build_label_token_set(tokenizer)
+    hash_tokens = build_hash_token_set(tokenizer)
 
     log("Tokenizing dataset...")
-    num_proc = min(8, os.cpu_count() or 1)
     dataset = dataset.map(
-        lambda x: tokenize(x, tokenizer, schema_tokens),
-        remove_columns=["prompt", "completion"],
-        num_proc=num_proc
+        lambda x: tokenize(x, tokenizer, label_tokens, hash_tokens),
+        remove_columns=[
+            "prompt_main",
+            "completion_main",
+            "prompt_contrast",
+            "completion_contrast"
+        ],
+        num_proc=min(8, os.cpu_count() or 1)
     )
 
     # QLoRA config
@@ -221,10 +310,7 @@ def main():
         r=LORA_R,
         lora_alpha=LORA_ALPHA,
         lora_dropout=LORA_DROPOUT,
-        target_modules=[
-            "q_proj", "k_proj", "v_proj", "o_proj",
-            "gate_proj", "up_proj", "down_proj"
-        ],
+        target_modules=["q_proj", "v_proj", "o_proj"],
         task_type="CAUSAL_LM"
     )
 
@@ -234,11 +320,15 @@ def main():
     # Training args
     args = TrainingArguments(
         output_dir=checkpoint_dir,
-        per_device_train_batch_size=2,
+        per_device_train_batch_size=1,
         gradient_accumulation_steps=8,
         num_train_epochs=NUM_EPOCHS,
         learning_rate=LR,
         bf16=True,
+
+        warmup_ratio=0.05,
+        lr_scheduler_type="cosine",
+        gradient_checkpointing=True,
 
         evaluation_strategy="steps",
         eval_steps=1000,
@@ -250,7 +340,7 @@ def main():
         remove_unused_columns=False
     )
 
-    trainer = WeightedLossTrainer(
+    trainer = DualPassTrainer(
         model=model,
         args=args,
         train_dataset=dataset["train"],
